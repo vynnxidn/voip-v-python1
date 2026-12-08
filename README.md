@@ -811,10 +811,3 @@ voip.local tetap tidak resolve; pakai IP yang dicetak server.
 Kalau di kampus ternyata terisolasi, solusi paling praktis: pakai hotspot HP atau router sendiri, lalu semua perangkat tersambung ke situ. Cert tetap otomatis dibuat ulang saat ./run.sh dijalankan.
 
 
-
-  █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
-  █  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
-  ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
-
-  Session   Siaran VoIP lewat browser
-  Continue  opencode -s ses_db4807e90ffeFtat2ZpUHEVVG6
