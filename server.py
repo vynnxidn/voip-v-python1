@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""
+VOIP / LAN - Python edition (aiohttp)
+
+WebRTC mesh voice chat untuk perangkat di WiFi yang sama.
+- HTTPS self-signed (supaya getUserMedia jalan di LAN)
+- WebSocket signaling
+- Static frontend
+
+Jalankan:
+    python server.py
+    HTTPS_PORT=3444 HTTP_PORT=3000 python server.py
+"""
+
+import asyncio
+import json
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    from aiohttp import WSMsgType, web
+except ImportError:
+    print("")
+    print("  [!] Package 'aiohttp' belum terpasang.")
+    print("      Jalankan dulu:")
+    print("        pip install -r requirements.txt")
+    print("")
+    sys.exit(1)
+
+HTTP_PORT = int(os.environ.get("HTTP_PORT", "3000"))
+HTTPS_PORT = int(os.environ.get("HTTPS_PORT", "3443"))
+MAX_ROOM = int(os.environ.get("MAX_ROOM", "8"))
+DEFAULT_ROOM = "utama"
+
+# Batas peserta: ip (default) = 1 perangkat/IP, device = 1 per deviceId, off = tanpa batas.
+LIMIT_MODE = os.environ.get("LIMIT_MODE", "ip").strip().lower()
+if LIMIT_MODE not in ("ip", "device", "off"):
+    LIMIT_MODE = "ip"
+
+# serve    = port HTTP menyajikan aplikasi juga (tanpa mic di perangkat lain)
+# redirect = port HTTP dialihkan ke HTTPS (perilaku lama)
+# off      = port HTTP tidak dipakai
+HTTP_MODE = os.environ.get("HTTP_MODE", "serve").strip().lower()
+if HTTP_MODE not in ("serve", "redirect", "off"):
+    HTTP_MODE = "serve"
+
+BASE_DIR = Path(__file__).resolve().parent
+PUBLIC_DIR = BASE_DIR / "public"
+CERT_DIR = BASE_DIR / "certs"
+KEY_PATH = CERT_DIR / "key.pem"
+CERT_PATH = CERT_DIR / "cert.pem"
+META_PATH = CERT_DIR / "meta.json"
+
+
+# ---------------------------------------------------------------------------
+# Util
+# ---------------------------------------------------------------------------
+
+def lan_ips():
+    ips = set()
+
+    # 1) Resolusi hostname
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except OSError:
+        pass
+
+    # 2) Interface dengan rute default
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if not ip.startswith("127."):
+            ips.add(ip)
+    except OSError:
+        pass
+
+    # 3) `ip -4 addr` (Linux) untuk semua interface
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, timeout=3)
+        for line in out.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                ip = parts[parts.index("inet") + 1].split("/")[0]
+                if not ip.startswith("127."):
+                    ips.add(ip)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+    return sorted(ips)
+
+
+def sanitize_room(raw):
+    room = str(raw or "").lower().strip()
+    room = "".join(ch for ch in room if ch.isalnum() or ch in "_-")[:32]
+    return room or DEFAULT_ROOM
+
+
+def sanitize_name(raw):
+    name = "".join(ch for ch in str(raw or "") if ch >= " " and ch not in "<>").strip()[:24]
+    return name or "Anonim"
+
+
+# ---------------------------------------------------------------------------
+# Sertifikat HTTPS self-signed
+# ---------------------------------------------------------------------------
+
+def ensure_cert(ips):
+    CERT_DIR.mkdir(parents=True, exist_ok=True)
+
+    meta = None
+    try:
+        meta = json.loads(META_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = None
+
+    up_to_date = (
+        KEY_PATH.exists()
+        and CERT_PATH.exists()
+        and isinstance(meta, dict)
+        and isinstance(meta.get("ips"), list)
+        and all(ip in meta["ips"] for ip in ips)
+    )
+    if up_to_date:
+        return True
+
+    sans = ["DNS:localhost", "DNS:voip.local", "IP:127.0.0.1"] + [f"IP:{ip}" for ip in ips]
+    san_str = ",".join(sans)
+
+    def args(enc_flag):
+        return [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", enc_flag,
+            "-keyout", str(KEY_PATH), "-out", str(CERT_PATH),
+            "-days", "3650",
+            "-subj", "/CN=voip.local",
+            "-addext", f"subjectAltName={san_str}",
+        ]
+
+    generated = False
+    for flag in ("-noenc", "-nodes"):
+        try:
+            subprocess.run(
+                args(flag),
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            generated = True
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    if not generated:
+        return False
+
+    try:
+        os.chmod(KEY_PATH, 0o600)
+    except OSError:
+        pass
+
+    META_PATH.write_text(
+        json.dumps(
+            {"ips": ips, "generatedAt": datetime.now(timezone.utc).isoformat()},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# State room
+# ---------------------------------------------------------------------------
+
+rooms = {}  # room -> {client_id: client}
+limit_slots = {}  # kunci batas (ip/device) -> client aktif
+
+
+def limit_key_of(client, msg):
+    """Kunci pembatas peserta aktif. None berarti tidak dibatasi."""
+    if LIMIT_MODE == "off":
+        return None
+
+    if LIMIT_MODE == "ip":
+        ip = client.get("ip")
+        return f"ip:{ip}" if ip else None
+
+    # LIMIT_MODE == "device"
+    raw = msg.get("deviceId")
+    if not isinstance(raw, str):
+        return None
+    key = "".join(ch for ch in raw if ch.isalnum() or ch in "_-")[:64]
+    return f"device:{key}" if len(key) >= 8 else None
+
+
+def limit_message():
+    if LIMIT_MODE == "ip":
+        return (
+            "Perangkat ini (IP yang sama) sudah bergabung. "
+            "1 perangkat hanya boleh 1 akun. Tutup tab lain dulu, lalu coba lagi."
+        )
+    return (
+        "Perangkat ini sudah dipakai untuk bergabung di tab/aplikasi lain. "
+        "Tutup tab lain dulu, lalu coba lagi."
+    )
+
+
+def roster_of(room):
+    members = rooms.get(room) or {}
+    ordered = sorted(members.values(), key=lambda c: c["joined_at"])
+    return [
+        {
+            "id": c["id"],
+            "name": c["name"],
+            "muted": c["muted"],
+            "listening": c["listening"],
+        }
+        for c in ordered
+    ]
+
+
+async def send(client, payload):
+    ws = client.get("ws")
+    if ws is None or ws.closed:
+        return
+    try:
+        await ws.send_json(payload)
+    except (ConnectionError, RuntimeError):
+        pass
+
+
+async def broadcast(room, payload, exclude=None):
+    members = rooms.get(room) or {}
+    for client in list(members.values()):
+        if exclude and client["id"] == exclude:
+            continue
+        await send(client, payload)
+
+
+async def leave_room(client):
+    slot = client.get("limit")
+    if slot and limit_slots.get(slot) is client:
+        limit_slots.pop(slot, None)
+        client["limit"] = None
+
+    room = client.get("room")
+    if not room:
+        return
+
+    client["room"] = None
+    members = rooms.get(room)
+    if not members:
+        return
+
+    member = members.pop(client["id"], None)
+    if not members:
+        rooms.pop(room, None)
+        return
+
+    await broadcast(room, {"type": "roster", "members": roster_of(room)})
+    if member:
+        await broadcast(
+            room,
+            {"type": "system", "text": f"{member['name']} keluar", "kind": "leave"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Handler pesan signaling
+# ---------------------------------------------------------------------------
+
+async def handle_join(client, msg):
+    room = sanitize_room(msg.get("room"))
+    name = sanitize_name(msg.get("name"))
+    listening = bool(msg.get("listening"))
+    req_id = msg.get("reqId")
+
+    current = client.get("room")
+    if current and current != room:
+        await leave_room(client)
+
+    # Re-join room yang sama: update data saja.
+    if client.get("room") == room:
+        existing = (rooms.get(room) or {}).get(client["id"])
+        if existing:
+            existing["name"] = name
+            existing["listening"] = listening
+            await send(
+                client,
+                {
+                    "type": "joined",
+                    "reqId": req_id,
+                    "ok": True,
+                    "selfId": client["id"],
+                    "room": room,
+                    "roster": roster_of(room),
+                    "max": MAX_ROOM,
+                },
+            )
+            await broadcast(room, {"type": "roster", "members": roster_of(room)})
+            return
+
+    # Batasi 1 peserta aktif per kunci (default: per IP).
+    slot_key = limit_key_of(client, msg)
+    if slot_key:
+        holder = limit_slots.get(slot_key)
+        if holder is not None and holder is not client:
+            holder_ws = holder.get("ws")
+            if holder_ws is not None and not holder_ws.closed:
+                await send(
+                    client,
+                    {
+                        "type": "joined",
+                        "reqId": req_id,
+                        "ok": False,
+                        "error": limit_message(),
+                    },
+                )
+                return
+        limit_slots[slot_key] = client
+        client["limit"] = slot_key
+
+    members = rooms.setdefault(room, {})
+    if len(members) >= MAX_ROOM:
+        if slot_key and limit_slots.get(slot_key) is client:
+            limit_slots.pop(slot_key, None)
+            client["limit"] = None
+        await send(
+            client,
+            {
+                "type": "joined",
+                "reqId": req_id,
+                "ok": False,
+                "error": f"Room penuh (maksimal {MAX_ROOM} peserta).",
+            },
+        )
+        return
+
+    client.update(
+        {
+            "room": room,
+            "name": name,
+            "muted": False,
+            "listening": listening,
+            "joined_at": time.time(),
+        }
+    )
+    members[client["id"]] = client
+
+    await send(
+        client,
+        {
+            "type": "joined",
+            "reqId": req_id,
+            "ok": True,
+            "selfId": client["id"],
+            "room": room,
+            "roster": roster_of(room),
+            "max": MAX_ROOM,
+        },
+    )
+    await broadcast(room, {"type": "roster", "members": roster_of(room)})
+    await broadcast(
+        room,
+        {"type": "system", "text": f"{name} bergabung", "kind": "join"},
+        exclude=client["id"],
+    )
+
+
+async def handle_mute(client, msg):
+    room = client.get("room")
+    if not room:
+        return
+    member = (rooms.get(room) or {}).get(client["id"])
+    if not member:
+        return
+    member["muted"] = bool(msg.get("muted"))
+    await broadcast(room, {"type": "roster", "members": roster_of(room)})
+
+
+async def handle_signal(client, msg):
+    room = client.get("room")
+    if not room:
+        return
+
+    kind = msg.get("kind")
+    if kind not in ("offer", "answer", "ice"):
+        return
+
+    to = msg.get("to")
+    if not to or to == client["id"]:
+        return
+
+    target = (rooms.get(room) or {}).get(to)
+    if not target:
+        return
+
+    await send(
+        target,
+        {
+            "type": "signal",
+            "from": client["id"],
+            "kind": kind,
+            "data": msg.get("data"),
+        },
+    )
+
+
+async def handle_message(client, msg):
+    kind = msg.get("type")
+    if kind == "join":
+        await handle_join(client, msg)
+    elif kind == "mute":
+        await handle_mute(client, msg)
+    elif kind == "leave":
+        await leave_room(client)
+        await send(client, {"type": "left"})
+    elif kind == "signal":
+        await handle_signal(client, msg)
+    elif kind == "ping":
+        await send(client, {"type": "pong"})
+
+
+async def ws_handler(request):
+    ws = web.WebSocketResponse(heartbeat=10, max_msg_size=1_000_000)
+    await ws.prepare(request)
+
+    client = {
+        "id": secrets.token_hex(4),
+        "ws": ws,
+        "room": None,
+        "name": "Anonim",
+        "muted": False,
+        "listening": False,
+        "joined_at": 0.0,
+        "limit": None,
+        "ip": request.remote or "-",
+    }
+
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(data, dict):
+                    await handle_message(client, data)
+            elif msg.type == WSMsgType.ERROR:
+                break
+    finally:
+        await leave_room(client)
+
+    return ws
+
+
+# ---------------------------------------------------------------------------
+# HTTP routes
+# ---------------------------------------------------------------------------
+
+async def index(request):
+    return web.FileResponse(
+        PUBLIC_DIR / "index.html", headers={"Cache-Control": "no-store"}
+    )
+
+
+async def stylesheet(request):
+    return web.FileResponse(
+        PUBLIC_DIR / "style.css", headers={"Cache-Control": "no-store"}
+    )
+
+
+async def javascript(request):
+    return web.FileResponse(
+        PUBLIC_DIR / "app.js", headers={"Cache-Control": "no-store"}
+    )
+
+
+async def favicon(request):
+    return web.Response(status=204)
+
+
+async def healthz(request):
+    return web.json_response({"ok": True})
+
+
+async def network_info(request):
+    ips = request.app["ips"]
+    scheme = request.scheme
+    host = request.url.host or "localhost"
+    port = request.url.port
+
+    # Kalau dibuka lewat localhost, beri link LAN supaya bisa dibagikan.
+    if host in ("localhost", "127.0.0.1", "::1") and ips:
+        host = ips[0]
+
+    origin = f"{scheme}://{host}"
+    if port:
+        origin = f"{origin}:{port}"
+
+    return web.json_response(
+        {"ips": ips, "port": port, "scheme": scheme, "origin": origin},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@web.middleware
+async def request_logger(request, handler):
+    """Cetak setiap request supaya kelihatan saat perangkat lain masuk."""
+    peer = request.remote or "-"
+    try:
+        response = await handler(request)
+        status = response.status
+    except web.HTTPException as exc:
+        status = exc.status
+        print(f"  [req] {peer} {request.method} {request.path_qs} -> {status}", flush=True)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [req] {peer} {request.method} {request.path_qs} -> 500 ({exc})", flush=True)
+        raise
+    print(f"  [req] {peer} {request.method} {request.path_qs} -> {status}", flush=True)
+    return response
+
+
+def build_app(ips):
+    app = web.Application(middlewares=[request_logger])
+    app["ips"] = ips
+
+    app.router.add_get("/", index)
+    app.router.add_get("/style.css", stylesheet)
+    app.router.add_get("/app.js", javascript)
+    app.router.add_get("/favicon.ico", favicon)
+    app.router.add_get("/healthz", healthz)
+    app.router.add_get("/api/network", network_info)
+    app.router.add_get("/ws", ws_handler)
+    return app
+
+
+async def redirect_handler(request):
+    host = request.host.split(":")[0] or "localhost"
+    raise web.HTTPPermanentRedirect(f"https://{host}:{HTTPS_PORT}{request.path_qs}")
+
+
+# ---------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------
+
+def banner(ips, using_https):
+    room = DEFAULT_ROOM
+    print("")
+    print("  ██████████████████████████████████████████████████████")
+    print("   VOIP / LAN  —  PYTHON + BRUTALISM")
+    print("  ██████████████████████████████████████████████████████")
+    print("")
+    if using_https:
+        print(f"  Di laptop ini (mic)    : https://localhost:{HTTPS_PORT}/?room={room}")
+        if ips:
+            for ip in ips:
+                print(f"  Perangkat lain (mic)   : https://{ip}:{HTTPS_PORT}/?room={room}")
+                if HTTP_MODE == "serve" and HTTP_PORT != HTTPS_PORT:
+                    print(f"  Perangkat lain (dengar): http://{ip}:{HTTP_PORT}/?room={room}")
+        else:
+            print("  [!] Tidak ada IP LAN terdeteksi. Pastikan WiFi tersambung.")
+        print("")
+        if HTTP_MODE == "serve" and HTTP_PORT != HTTPS_PORT:
+            print(f"  HTTP :{HTTP_PORT} menyajikan aplikasi TANPA mikrofon (hanya mendengar).")
+            print("  Browser memblokir mic di HTTP LAN. Untuk bicara, pakai link HTTPS.")
+        elif HTTP_MODE == "redirect" and HTTP_PORT != HTTPS_PORT:
+            print(f"  HTTP :{HTTP_PORT} dialihkan otomatis ke HTTPS :{HTTPS_PORT}.")
+        print("  Sertifikat self-signed: browser akan menampilkan peringatan.")
+        print("  Chrome/Edge : Advanced -> Proceed")
+        print("  Safari iOS  : Show Details -> visit this website")
+    else:
+        print(f"  Di laptop ini          : http://localhost:{HTTP_PORT}/?room={room}")
+        if ips:
+            for ip in ips:
+                print(f"  Perangkat lain         : http://{ip}:{HTTP_PORT}/?room={room}")
+        else:
+            print("  [!] Tidak ada IP LAN terdeteksi. Pastikan WiFi tersambung.")
+        print("")
+        print("  [!] HTTPS tidak aktif. Mikrofon hanya bisa dipakai di localhost.")
+        print("      Pastikan OpenSSL terpasang lalu restart server.")
+    print("")
+    limit_label = {
+        "ip": "1 perangkat/IP = 1 akun",
+        "device": "1 browser/perangkat = 1 akun",
+        "off": "tanpa batas perangkat (mode test)",
+    }.get(LIMIT_MODE, LIMIT_MODE)
+    print(f"  Batas peserta: {limit_label}.")
+    print(f"  Maksimal {MAX_ROOM} peserta per room. Tekan Ctrl+C untuk berhenti.")
+    print("")
+    sys.stdout.flush()
+
+
+async def amain():
+    ips = lan_ips()
+    cert_ok = ensure_cert(ips)
+    using_https = cert_ok
+
+    app = build_app(ips)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    try:
+        if using_https:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(CERT_PATH), str(KEY_PATH))
+            site = web.TCPSite(runner, "0.0.0.0", HTTPS_PORT, ssl_context=ctx)
+            await site.start()
+        else:
+            site = web.TCPSite(runner, "0.0.0.0", HTTP_PORT)
+            await site.start()
+    except OSError as exc:
+        main_port = HTTPS_PORT if using_https else HTTP_PORT
+        print("")
+        print(f"  [!] Port {main_port} gagal dipakai: {exc}")
+        print(f"      Hentikan aplikasi lain, atau jalankan:")
+        print(f"      HTTPS_PORT=3444 HTTP_PORT=3000 python server.py")
+        print("")
+        await runner.cleanup()
+        return
+
+    # Port HTTP kedua: sajikan aplikasi juga, atau redirect ke HTTPS.
+    if using_https and HTTP_PORT != HTTPS_PORT and HTTP_MODE != "off":
+        if HTTP_MODE == "serve":
+            try:
+                http_site = web.TCPSite(runner, "0.0.0.0", HTTP_PORT)
+                await http_site.start()
+            except OSError as exc:
+                print(f"  [http] Port {HTTP_PORT} gagal dipakai: {exc}")
+        else:
+            # HTTP_MODE == "redirect"
+            redirect_app = web.Application()
+            redirect_app.router.add_route("*", "/{tail:.*}", redirect_handler)
+            redirect_runner = web.AppRunner(redirect_app, access_log=None)
+            await redirect_runner.setup()
+            try:
+                redirect_site = web.TCPSite(redirect_runner, "0.0.0.0", HTTP_PORT)
+                await redirect_site.start()
+            except OSError:
+                print(f"  [http] Redirect :{HTTP_PORT} gagal jalan (port dipakai).")
+
+    banner(ips, using_https)
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+def main():
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        print("\n  Berhenti.")
+
+
+if __name__ == "__main__":
+    main()
