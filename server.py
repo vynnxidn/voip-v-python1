@@ -488,6 +488,12 @@ async def javascript(request):
     )
 
 
+async def qr_javascript(request):
+    return web.FileResponse(
+        PUBLIC_DIR / "qr.js", headers={"Cache-Control": "no-store"}
+    )
+
+
 async def favicon(request):
     return web.Response(status=204)
 
@@ -541,6 +547,7 @@ def build_app(ips):
     app.router.add_get("/", index)
     app.router.add_get("/style.css", stylesheet)
     app.router.add_get("/app.js", javascript)
+    app.router.add_get("/qr.js", qr_javascript)
     app.router.add_get("/favicon.ico", favicon)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/api/network", network_info)
