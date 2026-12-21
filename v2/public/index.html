@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>VOIP / LAN</title>
+  <meta name="description" content="Voice chat LAN peer-to-peer. Tanpa akun, tanpa server luar.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="page-noise" aria-hidden="true"></div>
+
+  <div class="app">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <div class="brand-text">
+          <p class="brand-kicker">LOCAL / P2P / NO ACCOUNT</p>
+          <h1 class="brand-title">VOIP<span class="brand-slash">/</span>LAN</h1>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="status-pill" id="statusPill" data-state="offline" title="Status koneksi signaling">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-label" id="statusLabel">OFFLINE</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- INFO STRIP -->
+    <div class="info-strip">
+      <div class="info-cell">
+        <span class="info-key">ROOM</span>
+        <span class="info-val" id="roomBadge">—</span>
+      </div>
+      <div class="info-cell">
+        <span class="info-key">MODE</span>
+        <span class="info-val" id="modeBadge">BELUM MASUK</span>
+      </div>
+      <div class="info-cell">
+        <span class="info-key">PESERTA</span>
+        <span class="info-val"><span id="peerCount">0</span>/<span id="peerMax">8</span></span>
+      </div>
+      <div class="info-cell info-cell-wide">
+        <span class="info-key">LINK</span>
+        <span class="info-val info-link" id="shareLinkText" title="Link room ini">—</span>
+      </div>
+    </div>
+
+    <main class="main-grid">
+      <!-- LEFT: JOIN / CONTROLS -->
+      <section class="panel panel-join">
+        <div class="panel-head">
+          <span class="panel-num">01</span>
+          <h2 class="panel-title">MASUK ROOM</h2>
+        </div>
+        <div class="panel-body">
+          <p class="panel-lead">
+            Ngobrol suara langsung antar perangkat di WiFi yang sama.
+            <span class="hl">Tanpa akun. Tanpa server luar.</span>
+          </p>
+
+          <form id="joinForm" class="join-form" autocomplete="off">
+            <label class="field">
+              <span class="field-label">NAMA KAMU</span>
+              <input class="field-input" id="nameInput" type="text" maxlength="24" placeholder="mis. Budi" spellcheck="false">
+              <span class="field-hint">Tampil ke peserta lain. Maks 24 karakter.</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">KODE ROOM</span>
+              <div class="field-row">
+                <input class="field-input" id="roomInput" type="text" maxlength="32" placeholder="utama" spellcheck="false">
+                <button type="button" class="btn btn-ghost btn-small" id="randomRoomBtn" title="Buat kode room acak">ACAK</button>
+              </div>
+              <span class="field-hint">Huruf/angka/-/_ . Yang sama = room yang sama.</span>
+            </label>
+
+            <label class="check-field" id="listenOnlyWrap">
+              <input type="checkbox" id="listenOnlyCheck">
+              <span class="check-box" aria-hidden="true"></span>
+              <span class="check-text">
+                <span class="check-title">Hanya mendengar (tanpa mikrofon)</span>
+                <span class="check-hint" id="listenOnlyHint">Pakai ini kalau cuma mau dengar. Di HTTP, mode ini dipilih otomatis.</span>
+              </span>
+            </label>
+
+            <div class="mic-warning" id="micWarning" role="status" aria-live="polite">
+              <span class="mic-warning-icon" aria-hidden="true">!</span>
+              <span class="mic-warning-text" id="micWarningText"></span>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary" id="joinBtn">
+                <span class="btn-icon" aria-hidden="true">&#9654;</span>
+                MASUK &amp; GABUNG
+              </button>
+            </div>
+          </form>
+
+          <div class="joined-actions" id="joinedActions" hidden>
+            <div class="joined-as">
+              <span class="joined-as-label">KAMU MASUK SEBAGAI</span>
+              <span class="joined-as-name" id="selfName">—</span>
+            </div>
+            <div class="control-row">
+              <button type="button" class="btn btn-primary" id="muteBtn">
+                <span class="btn-icon" id="muteIcon" aria-hidden="true">&#9679;</span>
+                <span id="muteLabel">MUTE</span>
+              </button>
+              <button type="button" class="btn btn-accent" id="upgradeBtn" hidden>
+                <span class="btn-icon" aria-hidden="true">&#9650;</span>
+                IKUT BICARA
+              </button>
+              <button type="button" class="btn btn-ghost" id="leaveBtn">
+                <span class="btn-icon" aria-hidden="true">&#9632;</span>
+                KELUAR
+              </button>
+            </div>
+            <p class="control-note" id="controlNote">Tip: pakai headphone biar tidak feedback.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT: ROSTER -->
+      <section class="panel panel-roster">
+        <div class="panel-head">
+          <span class="panel-num">02</span>
+          <h2 class="panel-title">DI DALAM ROOM</h2>
+          <div class="panel-head-right">
+            <span class="live-badge" id="liveBadge">
+              <span class="live-dot" aria-hidden="true"></span>
+              LIVE
+            </span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="roster" id="roster">
+            <div class="roster-empty" id="rosterEmpty">
+              <div class="roster-empty-icon" aria-hidden="true">
+                <span></span><span></span><span></span><span></span>
+              </div>
+              <p class="roster-empty-title">BELUM ADA SIAPA-SIAPA</p>
+              <p class="roster-empty-sub">Masuk room, lalu bagikan link ke perangkat lain di WiFi yang sama.</p>
+            </div>
+            <ul class="roster-list" id="rosterList" aria-label="Daftar peserta"></ul>
+          </div>
+
+          <div class="share-box">
+            <div class="share-box-head">
+              <span class="share-box-title">BAGIKAN LINK ROOM</span>
+              <span class="share-box-tag">WIFI SAMA</span>
+            </div>
+            <div class="share-link-row">
+              <input class="share-link-input" id="shareLinkInput" type="text" readonly value="—">
+              <button type="button" class="btn btn-ghost btn-small" id="copyLinkBtn">SALIN</button>
+              <button type="button" class="btn btn-ghost btn-small" id="shareBtn">BAGIKAN</button>
+            </div>
+            <p class="share-note" id="shareNote">Buka link di HP/laptop lain yang tersambung ke WiFi yang sama.</p>
+
+            <div class="qr-wrap">
+              <div class="qr-canvas-box">
+                <canvas id="qrCanvas" width="220" height="220" aria-label="QR code link room"></canvas>
+              </div>
+              <div class="qr-meta">
+                <p class="qr-title">SCAN QR</p>
+                <p class="qr-desc">Scan dari kamera HP untuk langsung buka link room ini.</p>
+                <p class="qr-url" id="qrUrlText">—</p>
+                <button type="button" class="btn btn-ghost btn-small qr-download-btn" id="downloadQrBtn">DOWNLOAD QR</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- LOG -->
+    <section class="panel panel-log">
+      <div class="panel-head panel-head-compact">
+        <span class="panel-num">03</span>
+        <h2 class="panel-title">LOG ROOM</h2>
+        <button type="button" class="btn btn-ghost btn-tiny" id="clearLogBtn">BERSIHKAN</button>
+      </div>
+      <div class="panel-body panel-body-compact">
+        <ul class="log-list" id="logList" aria-live="polite" aria-label="Log aktivitas">
+          <li class="log-item log-system">
+            <span class="log-time">--:--:--</span>
+            <span class="log-text">Siap. Isi nama, pilih room, lalu masuk.</span>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div class="footer-left">
+        <span class="footer-brand">VOIP/LAN</span>
+        <span class="footer-sep" aria-hidden="true">//</span>
+        <span class="footer-note">WebRTC mesh &middot; signaling lokal &middot; audio P2P</span>
+      </div>
+      <div class="footer-right">
+        <span class="footer-note" id="footerSecure">—</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Audio remotes are injected here -->
+  <div id="audioSink" class="audio-sink" aria-hidden="true"></div>
+
+  <script src="/qr.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
