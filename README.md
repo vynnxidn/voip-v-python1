@@ -3,6 +3,7 @@
 Ngobrol suara bareng semua perangkat di **WiFi yang sama**, langsung dari browser.
 Tidak ada akun, tidak ada server luar, tidak ada database. Suara mengalir
 peer-to-peer lewat **WebRTC mesh**; signaling-nya lokal lewat **WebSocket**.
+catatan : penting untuk pengguna  windows mengalami sedikit bugs.
 
 ![stack](https://img.shields.io/badge/backend-aiohttp%20%2B%20WebSocket-black)
 ![frontend](https://img.shields.io/badge/frontend-WebRTC%20mesh-c8ff00)
